@@ -1,44 +1,69 @@
 #Requires AutoHotkey v2.0
 ; https://www.reddit.com/r/AutoHotkey/comments/1fvsm2y/force_windows_11_to_open_file_explorer_in_new_tab/
-; 系统中文，控制面板显示不一样，改为按路径判断是否合并，不再依赖窗口文字（解决时序竞争）：
+; 版本号：统一在类内 ForceOneExplorerWindow.Version 维护
+; 按路径判断是否合并，不再依赖窗口文字（解决中文系统与时序竞争）：
 ; - 控制面板类别视图整族（::{26EE0668-…} 开头）与"所有控制面板项"：导航前直接排除
-; - 已知"导航会弹新窗口"的页（如 管理存储空间）：按末尾 CLSID 直接跳过（knownBad 名单）
-; - 已知可合并的页（如 网络和共享中心）：按末尾 CLSID 直通，跳过弹窗检测与宽限期（knownGood 名单）
-; - 未知弹窗页：运行时自动识别（Navigate2 后检测新窗口），记入 BadPaths 本次运行内不再尝试
-; - 已成功合并（宽限期确认无弹窗）的路径记入 GoodPaths，本次运行内再次合并时跳过 1 秒弹窗检测与宽限期，立即关原窗口
-; - 路径先校验格式再使用，规避 ShellWindows 残留对象返回的垃圾串（如 "OleMainThreadWndClass ..."）
-; - 读取路径或导航失败时恢复窗口显示，不再报错、不丢窗口
-; - 附带修复：文件夹名称里含"控制面板"也能正常合并了
+; - 已知"导航会弹新窗口"的页：按末尾 CLSID 直接跳过（KnownBadCLSIDs）
+; - 已知可合并的页：按末尾 CLSID 直通，跳过弹窗检测与宽限期（KnownGoodCLSIDs）
+; - 普通文件系统路径：直接合并，不做弹窗检测与宽限期（避免 1 秒延迟与连开误判）
+; - 未知虚拟路径：运行时自动识别（Navigate2 后检测新窗口），记入 BadPaths 本次运行内不再尝试
+; - 已验证可合并的虚拟路径记入 GoodPaths，再次合并时跳过检测与宽限期
 ; 调试：右键托盘图标切"调试模式"，或带 --debug 参数启动；日志写入脚本同目录 1explorer_debug.log
 Persistent
 
 ForceOneExplorerWindow()
 
 class ForceOneExplorerWindow {
+    static Version := '1.0.0'  ; 修改此处即可同步托盘提示、菜单、日志
+
+    ; ===== 可配置项 =====
+    static KnownBadCLSIDs := [
+        'F942C606-0914-47AB-BE56-1321B8035096',  ; 管理存储空间
+        'D9EF8727-CAC2-4E60-809E-86F80A666C91',  ; BitLocker 驱动器加密
+    ]
+    static KnownGoodCLSIDs := [
+        '7007ACC7-3202-11D1-AAD2-00805FC1270E',  ; 网络和共享中心
+    ]
+    static PopupCheckMs := 1000   ; 未知虚拟路径导航后等待检测弹窗的时长（ms）
+    static GracePeriodMs := 2000  ; 宽限期时长（ms）
+    ; ====================
+
+    static IID_IShellBrowser := '{000214E2-0000-0000-C000-000000000046}'
 
     static __New() {
         this.FirstWindow := 0
         this.hHook := 0
         this.pWinEventHook := CallbackCreate(ObjBindMethod(this, 'WinEventProc'),, 7)
         this.IgnoreWindows := Map()
-        this.BadPaths := Map()      ; 实测无法在标签页打开的页（导航会弹新窗口），本次运行内不再尝试
-        this.GoodPaths := Map()     ; 宽限期确认无弹窗、已成功合并过的路径，再次合并时跳过宽限期
-        this.LastTabItem := 0       ; 最近新建的标签页对象及导航前地址，合并失败时用于撤销导航
+        this.InFlightWindows := Map()          ; 防止同一 hwnd 重复进入合并流程
+        this.BadPaths := this.CreateCIMap()      ; 实测无法在标签页打开的虚拟路径
+        this.GoodPaths := this.CreateCIMap()     ; 已确认无弹窗、可合并的虚拟路径
+        this.PendingMerges := this.CreateCIMap() ; path -> 原窗口 hwnd（0 表示原窗口已提前关闭）
+        this.LastTabItem := 0
         this.LastTabPrevURL := ''
-        this.PendingMerges := Map() ; path -> 等待"未弹窗"确认的原窗口 hwnd（宽限 2 秒后才关闭）
         this.MergeLock := false
         this.shellWindows := ComObject('Shell.Application').Windows
+        this.KnownBadRegex := this.BuildCLSIDRegex(this.KnownBadCLSIDs)
+        this.KnownGoodRegex := this.BuildCLSIDRegex(this.KnownGoodCLSIDs)
+
         this.DebugLog := A_ScriptDir '\1explorer_debug.log'
         this.DebugMode := false
         for arg in A_Args {
             if arg = '--debug' || arg = '/debug'
                 this.DebugMode := true
         }
+
+        A_IconTip := '1explorer v' this.Version
         A_TrayMenu.Add()
+        verItem := '版本 v' this.Version
+        A_TrayMenu.Add(verItem, (*) => 0)
+        A_TrayMenu.Disable(verItem)
         A_TrayMenu.Add('调试模式', ObjBindMethod(this, 'ToggleDebug'))
         if this.DebugMode
             A_TrayMenu.Check('调试模式')
-        this.Log('脚本启动')
+
+        OnExit(ObjBindMethod(this, 'Cleanup'))
+        this.Log('脚本启动 v' this.Version)
     }
 
     static Call() {
@@ -49,22 +74,68 @@ class ForceOneExplorerWindow {
         }
     }
 
+    static Cleanup(*) {
+        if this.hHook {
+            DllCall('UnhookWinEvent', 'ptr', this.hHook)
+            this.hHook := 0
+        }
+        if this.pWinEventHook {
+            CallbackFree(this.pWinEventHook)
+            this.pWinEventHook := 0
+        }
+        ; 退出/重载时恢复仍处于透明隐藏状态的窗口
+        try {
+            for hwnd in WinGetList('ahk_class CabinetWClass') {
+                try {
+                    if WinGetTransparent(hwnd) = 0
+                        WinSetTransparent('Off', hwnd)
+                }
+            }
+        }
+    }
+
+    static CreateCIMap() {
+        m := Map()
+        m.CaseSense := 'Off'
+        return m
+    }
+
+    static BuildCLSIDRegex(list) {
+        if list.Length = 0
+            return ''
+        out := ''
+        for i, id in list
+            out .= (i > 1 ? '|' : '') id
+        return 'i)::\{(?:' out ')\}$'
+    }
+
+    static GetTabHwnd(w) {
+        tabHwnd := 0
+        try {
+            shellBrowser := ComObjQuery(w, this.IID_IShellBrowser, this.IID_IShellBrowser)
+            ComCall(3, shellBrowser, 'ptr*', &tabHwnd)
+        }
+        return tabHwnd
+    }
+
     static GetPath(hwnd) {
-        static IID_IShellBrowser := '{000214E2-0000-0000-C000-000000000046}'
         shellWindows := this.shellWindows
         lastBad := ''
         this.WaitForSameWindowCount()
+        activeTab := 0
         try activeTab := ControlGetHwnd('ShellTabWindowClass1', hwnd)
         loop 20 {  ; 等待新窗口的 COM 对象就绪，最多约 2 秒
+            if !WinExist(hwnd)
+                return ''
+            if !activeTab
+                try activeTab := ControlGetHwnd('ShellTabWindowClass1', hwnd)
             for w in shellWindows {
-                if w.hwnd != hwnd
-                    continue
                 path := ''
                 try {
-                    if IsSet(activeTab) {
-                        shellBrowser := ComObjQuery(w, IID_IShellBrowser, IID_IShellBrowser)
-                        ComCall(3, shellBrowser, 'uint*', &thisTab:=0)
-                        if thisTab = activeTab
+                    if w.hwnd != hwnd
+                        continue
+                    if activeTab {
+                        if this.GetTabHwnd(w) = activeTab
                             path := w.Document.Folder.Self.Path
                     } else {
                         path := w.Document.Folder.Self.Path
@@ -81,85 +152,103 @@ class ForceOneExplorerWindow {
         return ''
     }
 
-    ; ShellWindows 里可能残留刚关闭窗口的对象：此时读 Document.Folder.Self.Path 会得到已释放内存里的垃圾串
-    ; （如 "OleMainThreadWndClass A2DD-08002B30309D}\::{...}"），必须校验后再用
+    static IsVirtualPath(path) {
+        return SubStr(path, 1, 3) = '::{'
+    }
+
+    ; ShellWindows 里可能残留刚关闭窗口的对象，读到的可能是已释放内存里的垃圾串，必须校验后再用
     static IsValidPath(path) {
         if path = ''
             return false
-        ; 虚拟路径（含 ::{父}\::{子} 复合路径）；具体是否存在交给后续 SHParseDisplayName 校验
         if path ~= 'i)^::\{[0-9A-F]{8}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{12}\}'
             return true
         return FileExist(path) != ''
     }
 
-    ; 在导航之前就排除无法作为标签页打开的页（knownGood 直通优先）：
-    ; - 控制面板类别视图（::{26EE0668-…} 开头）：主页、::{26EE0668-…}\0、…\5\::{BitLocker} 等
-    ;   导航这类页会弹新窗口，并让主窗口整体被"挪到控制面板"任务栏分组，所以一律不试
-    ; - "所有控制面板项"（::{21EC2020-…} 结尾，含复合路径）
-    ; - 已知"导航会弹新窗口"的页（按末尾 CLSID，兼容不同入口）
-    static IsExcludedPath(path) {
-        static knownBad := '(?:F942C606-0914-47AB-BE56-1321B8035096|D9EF8727-CAC2-4E60-809E-86F80A666C91)'  ; F942C606=管理存储空间, D9EF8727=BitLocker 驱动器加密
-        if this.IsKnownGoodPath(path)  ; 白名单优先：确认可合并的页不受下面规则影响
-            return false
-        return path ~= 'i)^::\{26EE0668-A00A-44D7-9371-BEB064C98683\}'      ; 类别视图整族（含 \0、\5\::{…}）
-            || path ~= 'i)::\{21EC2020-3AEA-1069-A2DD-08002B30309D\}(?:\\[^\\]*)?$'
-            || path ~= 'i)::\{' knownBad '\}$'
+    static IsKnownGoodPath(path) {
+        return this.KnownGoodRegex != '' && path ~= this.KnownGoodRegex
     }
 
-    ; 已知可合并的页（按末尾 CLSID 匹配，兼容不同入口的复合路径）：
-    ; 跳过弹窗检测与宽限期，导航成功后立即关闭原窗口
-    static IsKnownGoodPath(path) {
-        static knownGood := '(?:7007ACC7-3202-11D1-AAD2-00805FC1270E)'  ; 7007ACC7 = 网络和共享中心
-        return path ~= 'i)::\{' knownGood '\}$'
+    ; 在导航前排除无法作为标签页打开的页（KnownGood 白名单优先）
+    static IsExcludedPath(path) {
+        if this.IsKnownGoodPath(path)
+            return false
+        return path ~= 'i)^::\{26EE0668-A00A-44D7-9371-BEB064C98683\}'
+            || path ~= 'i)::\{21EC2020-3AEA-1069-A2DD-08002B30309D\}(?:\\[^\\]*)?$'
+            || (this.KnownBadRegex != '' && path ~= this.KnownBadRegex)
     }
 
     static MergeWindows() {
         windows := WinGetList('ahk_class CabinetWClass')
         if windows.Length = 0
             return
-        this.FirstWindow := windows.RemoveAt(1)
-        this.Log('启动：主窗口 hwnd=' this.FirstWindow)
-        if WinGetTransparent(this.FirstWindow) = 0 {
-            WinSetTransparent("Off", this.FirstWindow)
-        }
-        firstWindow := this.FirstWindow
-        shellWindows := this.shellWindows
-        seen := Map()
-        keep := Map()
-        paths := []
-        for w in shellWindows {
-            if w.hwnd = firstWindow
-                continue
-            seen.Set(w.hwnd, 1)
-            path := ''
-            try path := w.Document.Folder.Self.Path
-            if !this.IsValidPath(path) || this.IsExcludedPath(path) {
-                keep.Set(w.hwnd, 1)
-                this.Log('启动合并：保留独立窗口 hwnd=' w.hwnd ' path=' path)
-                continue
+
+        ; 按窗口分组收集标签页路径，避免多标签窗口含排除项时把其他标签页重复合并
+        winInfo := Map()  ; hwnd -> { paths: [], excluded: false }
+        for w in this.shellWindows {
+            try {
+                wh := w.hwnd
+                if !winInfo.Has(wh)
+                    winInfo[wh] := { paths: [], excluded: false }
+                path := ''
+                try path := w.Document.Folder.Self.Path
+                if !this.IsValidPath(path) || this.IsExcludedPath(path) {
+                    winInfo[wh].excluded := true
+                    this.Log('启动合并：标记保留窗口 hwnd=' wh ' path=' path)
+                } else {
+                    winInfo[wh].paths.push(path)
+                }
             }
-            paths.push(path)
         }
+
+        ; 选择第一个可读且不含排除项的窗口作为 FirstWindow
+        this.FirstWindow := 0
         for hwnd in windows {
-            if !seen.Has(hwnd) || keep.Has(hwnd) {
-                if WinGetTransparent(hwnd) = 0  ; 上次异常退出可能残留透明窗口，恢复显示
-                    WinSetTransparent('Off', hwnd)
-                continue  ; 读不到路径或不需要合并的窗口保持原样
+            if winInfo.Has(hwnd) && !winInfo[hwnd].excluded && winInfo[hwnd].paths.Length > 0 {
+                this.FirstWindow := hwnd
+                break
             }
-            PostMessage(0x0112, 0xF060,,, hwnd)  ; 0x0112 = WM_SYSCOMMAND, 0xF060 = SC_CLOSE
-            WinWaitClose(hwnd)
         }
-        for path in paths {
+        if !this.FirstWindow {
+            this.Log('启动：无可用主窗口（全部为独立/不可读窗口）')
+            for hwnd in windows
+                this.RestoreTransparency(hwnd)
+            return
+        }
+
+        this.RestoreTransparency(this.FirstWindow)
+        this.Log('启动：主窗口 hwnd=' this.FirstWindow)
+
+        pathsToOpen := []
+        for hwnd in windows {
+            if hwnd = this.FirstWindow
+                continue
+            if !winInfo.Has(hwnd) || winInfo[hwnd].excluded || winInfo[hwnd].paths.Length = 0 {
+                this.RestoreTransparency(hwnd)
+                continue
+            }
+            for p in winInfo[hwnd].paths
+                pathsToOpen.push(p)
+            PostMessage(0x0112, 0xF060,,, hwnd)  ; WM_SYSCOMMAND, SC_CLOSE
+            WinWaitClose(hwnd,, 3)
+        }
+        for path in pathsToOpen {
             this.Log('启动合并：新标签页打开 ' path)
             this.OpenInNewTab(path)
         }
     }
 
+    static RestoreTransparency(hwnd) {
+        try {
+            if WinGetTransparent(hwnd) = 0
+                WinSetTransparent('Off', hwnd)
+        }
+    }
+
     static WinEventProc(hWinEventHook, event, hwnd, idObject, idChild, idEventThread, dwmsEventTime) {
         Critical(-1)
-        if !(idObject = 0 && idChild = 0) {
+        if !(idObject = 0 && idChild = 0)
             return
-        }
         switch event {
             case 0x8000:  ; EVENT_OBJECT_CREATE
                 ancestor := DllCall('GetAncestor', 'ptr', hwnd, 'uint', 2, 'ptr')
@@ -168,26 +257,28 @@ class ForceOneExplorerWindow {
                         if ancestor = this.FirstWindow
                             return
                         if WinGetTransparent(ancestor) = '' {
-                            ; Hide window as early as possible
                             WinSetTransparent(0, ancestor)
                             this.Log('CREATE：隐藏新窗口 hwnd=' ancestor)
                         }
                     }
                 }
             case 0x8002:  ; EVENT_OBJECT_SHOW
-                if WinExist(hwnd) && WinGetClass(hwnd) = 'CabinetWClass' {
-                    if this.IgnoreWindows.Has(hwnd)
-                        return
-                    if !WinExist(this.FirstWindow) {
-                        this.FirstWindow := hwnd
-                        WinSetTransparent('Off', hwnd)
-                        this.Log('SHOW：设为主窗口 hwnd=' hwnd)
-                        SetTimer(() => this.CheckFirstWindow(hwnd), -1)
-                        return
-                    }
-                    if WinGetTransparent(hwnd) = 0 {
-                        this.Log('SHOW：进入合并流程 hwnd=' hwnd)
-                        SetTimer(() => this.MergeWindow(hwnd), -1)
+                try {
+                    if WinExist(hwnd) && WinGetClass(hwnd) = 'CabinetWClass' {
+                        if this.IgnoreWindows.Has(hwnd)
+                            return
+                        if !WinExist(this.FirstWindow) {
+                            this.FirstWindow := hwnd
+                            WinSetTransparent('Off', hwnd)
+                            this.Log('SHOW：设为主窗口 hwnd=' hwnd)
+                            SetTimer(() => this.CheckFirstWindow(hwnd), -1)
+                            return
+                        }
+                        if WinGetTransparent(hwnd) = 0 && !this.InFlightWindows.Has(hwnd) {
+                            this.InFlightWindows[hwnd] := 1
+                            this.Log('SHOW：进入合并流程 hwnd=' hwnd)
+                            SetTimer(() => this.MergeWindow(hwnd), -1)
+                        }
                     }
                 }
             case 0x8001:  ; EVENT_OBJECT_DESTROY
@@ -195,23 +286,42 @@ class ForceOneExplorerWindow {
                     this.IgnoreWindows.Delete(hwnd)
                     this.Log('DESTROY：清理忽略列表 hwnd=' hwnd)
                 }
+                if this.InFlightWindows.Has(hwnd)
+                    this.InFlightWindows.Delete(hwnd)
         }
     }
 
-    ; 把 hwnd 合并为 FirstWindow 的标签页；无法合并时恢复显示并忽略该窗口
     static MergeWindow(hwnd) {
         timeout := A_TickCount + 15000
-        while this.MergeLock {  ; 一次只合并一个，弹出窗口检测依赖窗口列表快照
+        while this.MergeLock {
             sleep 50
             if A_TickCount > timeout {
-                ; 上一个合并被卡住（如恰逢另一窗口创建，计数等待吃满超时），放弃本次合并而非无锁硬闯
                 this.Log('等合并锁超时，放弃合并并恢复窗口 hwnd=' hwnd)
                 this.RestoreWindow(hwnd)
                 return
             }
         }
-        if !WinExist(hwnd)
+        if !WinExist(hwnd) {
+            if this.InFlightWindows.Has(hwnd)
+                this.InFlightWindows.Delete(hwnd)
             return
+        }
+        if hwnd = this.FirstWindow {
+            this.RestoreTransparency(hwnd)
+            if this.InFlightWindows.Has(hwnd)
+                this.InFlightWindows.Delete(hwnd)
+            return
+        }
+        if !WinExist(this.FirstWindow) {
+            this.FirstWindow := hwnd
+            this.RestoreTransparency(hwnd)
+            if this.InFlightWindows.Has(hwnd)
+                this.InFlightWindows.Delete(hwnd)
+            this.Log('合并前主窗口已关闭，晋升为主窗口 hwnd=' hwnd)
+            this.CheckFirstWindow(hwnd)
+            return
+        }
+
         this.Log('开始合并 hwnd=' hwnd)
         path := this.GetPath(hwnd)
         if path = '' || this.IsExcludedPath(path) || this.BadPaths.Has(path) {
@@ -220,39 +330,37 @@ class ForceOneExplorerWindow {
             this.RestoreWindow(hwnd)
             return
         }
-        if this.PendingMerges.Has(path) {
+
+        isVirtual := this.IsVirtualPath(path)
+        ; 仅虚拟路径需要检测迟到弹窗（普通文件夹不会弹控制面板新窗口）
+        if isVirtual && this.PendingMerges.Has(path) {
             orig := this.PendingMerges[path]
             this.PendingMerges.Delete(path)
             if orig = 0 {
-                ; 已知可合并路径刚合并完（原窗口已提前关闭）：这是迟到弹窗的复制品，直接关掉
                 this.Log('迟到弹窗：已知可合并路径，关闭复制品 hwnd=' hwnd ' path=' path)
-                if WinExist(hwnd)
-                    WinClose(hwnd)
+                this.CloseWindow(hwnd)
                 return
             }
-            ; 上一次合并的页弹出了新窗口：该页无法在标签页原地打开
-            ; 关掉弹出的复制品，恢复原来的 Explorer 窗口（避免窗口"跑到控制面板"）
             this.BadPaths[path] := 1
-            if this.GoodPaths.Has(path)  ; Map.Delete 键不存在会抛异常
+            if this.GoodPaths.Has(path)
                 this.GoodPaths.Delete(path)
-            this.Log('迟到弹窗：关闭复制品 hwnd=' hwnd '，恢复原窗口 hwnd=' orig '；判定不可合并 path=' path '（可把末尾 CLSID 加入 knownBad）')
-            if WinExist(hwnd)
-                WinClose(hwnd)
+            this.Log('迟到弹窗：关闭复制品 hwnd=' hwnd '，恢复原窗口 hwnd=' orig '；判定不可合并 path=' path)
+            this.CloseWindow(hwnd)
             this.RestoreWindow(orig)
             return
         }
+
         spawned := 0
         ok := false
-        ; 已确认可合并（运行时验证过或静态 knownGood 名单）：跳过 1 秒弹窗检测和宽限期，立即关原窗口
-        isGood := this.GoodPaths.Has(path) || this.IsKnownGoodPath(path)
+        isFast := !isVirtual || this.GoodPaths.Has(path) || this.IsKnownGoodPath(path)
         this.MergeLock := true
         try {
             before := Map()
             for h in WinGetList('ahk_class CabinetWClass')
                 before[h] := 1
             ok := this.OpenInNewTab(path)
-            if ok && !isGood {
-                sleep 1000  ; 等可能弹出的新窗口（原窗口此时是隐藏的，用户无感知）
+            if ok && !isFast {
+                sleep this.PopupCheckMs
                 for h in WinGetList('ahk_class CabinetWClass') {
                     if !before.Has(h) && h != hwnd {
                         spawned := h
@@ -263,31 +371,33 @@ class ForceOneExplorerWindow {
         } finally {
             this.MergeLock := false
         }
+
         if ok && !spawned {
-            if isGood {
-                this.Log('合并成功（已知可合并，立即关闭原窗口）hwnd=' hwnd ' path=' path)
-                if WinExist(hwnd)
-                    WinClose(hwnd)
-                ; 原窗口已关，但仍留 2 秒记录：期间同路径迟到弹窗的复制品直接关掉（无需恢复）
+            if !isVirtual {
+                this.Log('合并成功（普通路径，立即关闭原窗口）hwnd=' hwnd ' path=' path)
+                this.CloseWindow(hwnd)
+            } else if isFast {
+                this.Log('合并成功（已知可合并虚拟路径，立即关闭原窗口）hwnd=' hwnd ' path=' path)
+                this.CloseWindow(hwnd)
                 this.PendingMerges[path] := 0
-                SetTimer(ObjBindMethod(this, 'FinalizeMerge', path), -2000)
+                SetTimer(ObjBindMethod(this, 'FinalizeMerge', path), -this.GracePeriodMs)
             } else {
-                ; 暂不关闭原窗口：宽限 2 秒确认没有迟到的弹窗后，由 FinalizeMerge 关闭
                 this.PendingMerges[path] := hwnd
-                SetTimer(ObjBindMethod(this, 'FinalizeMerge', path), -2000)
-                this.Log('合并成功，宽限 2 秒后关闭原窗口 hwnd=' hwnd ' path=' path)
+                SetTimer(ObjBindMethod(this, 'FinalizeMerge', path), -this.GracePeriodMs)
+                this.Log('合并成功，宽限 ' this.GracePeriodMs 'ms 后关闭原窗口 hwnd=' hwnd ' path=' path)
             }
-            if WinExist(this.FirstWindow) && WinGetMinMax(this.FirstWindow) = -1
-                WinRestore(this.FirstWindow)
+            try {
+                if WinExist(this.FirstWindow) && WinGetMinMax(this.FirstWindow) = -1
+                    WinRestore(this.FirstWindow)
+            }
         } else {
             if spawned {
                 this.BadPaths[path] := 1
-                if this.GoodPaths.Has(path)  ; Map.Delete 键不存在会抛异常
+                if this.GoodPaths.Has(path)
                     this.GoodPaths.Delete(path)
-                this.Log('导航弹出新窗口 hwnd=' spawned '；判定不可合并 path=' path '（可把末尾 CLSID 加入 knownBad）')
-                if WinExist(spawned)
-                    WinClose(spawned)
-                this.UndoTab()  ; 撤销主窗口里新建标签页的导航，避免整个窗口被挪到"控制面板"任务栏分组
+                this.Log('导航弹出新窗口 hwnd=' spawned '；判定不可合并 path=' path '（可把末尾 CLSID 加入 KnownBadCLSIDs）')
+                this.CloseWindow(spawned)
+                this.UndoTab()
             } else {
                 this.Log('OpenInNewTab 失败 path=' path)
             }
@@ -295,14 +405,21 @@ class ForceOneExplorerWindow {
         }
     }
 
-    static RestoreWindow(hwnd) {
-        this.IgnoreWindows.Set(hwnd, 1)
-        this.Log('恢复窗口显示并忽略 hwnd=' hwnd)
+    static CloseWindow(hwnd) {
+        if this.InFlightWindows.Has(hwnd)
+            this.InFlightWindows.Delete(hwnd)
         if WinExist(hwnd)
-            WinSetTransparent('Off', hwnd)
+            try WinClose(hwnd)
     }
 
-    ; 合并失败后把新建的标签页导航回导航前地址，撤销"整个主窗口被挪到控制面板"的副作用
+    static RestoreWindow(hwnd) {
+        if this.InFlightWindows.Has(hwnd)
+            this.InFlightWindows.Delete(hwnd)
+        this.IgnoreWindows.Set(hwnd, 1)
+        this.Log('恢复窗口显示并忽略 hwnd=' hwnd)
+        this.RestoreTransparency(hwnd)
+    }
+
     static UndoTab() {
         item := this.LastTabItem
         url := this.LastTabPrevURL
@@ -318,23 +435,20 @@ class ForceOneExplorerWindow {
         }
     }
 
-    ; 宽限期结束仍没弹窗：合并确认成功，关闭原窗口
     static FinalizeMerge(path) {
         if !this.PendingMerges.Has(path)
-            return  ; 弹窗分支已处理
+            return
         hwnd := this.PendingMerges[path]
         this.PendingMerges.Delete(path)
-        this.GoodPaths[path] := 1  ; 已验证可合并，下次同路径跳过宽限期
-        if hwnd {  ; hwnd = 0 表示已知可合并路径：原窗口早已关闭，仅清理记录
+        this.GoodPaths[path] := 1
+        if hwnd {
             this.Log('宽限期无弹窗，关闭原窗口 hwnd=' hwnd ' path=' path)
-            if WinExist(hwnd)
-                WinClose(hwnd)
+            this.CloseWindow(hwnd)
         } else {
             this.Log('宽限期无弹窗（原窗口已提前关闭）path=' path)
         }
     }
 
-    ; 若 FirstWindow 本身是无法合并的页（如控制面板主页），改回独立窗口
     static CheckFirstWindow(hwnd) {
         if hwnd != this.FirstWindow || !WinExist(hwnd)
             return
@@ -347,7 +461,6 @@ class ForceOneExplorerWindow {
         }
     }
 
-    ; 调试模式：托盘菜单切换，或带 --debug 参数启动
     static ToggleDebug(*) {
         if this.DebugMode {
             this.Log('=== 调试模式关闭 ===')
@@ -357,11 +470,10 @@ class ForceOneExplorerWindow {
             this.DebugMode := true
             A_TrayMenu.Check('调试模式')
             this.Log('=== 调试模式开启 ===')
-            TrayTip('日志写入 ' this.DebugLog, '1explorer 调试模式已开启')
+            TrayTip('日志写入 ' this.DebugLog, '1explorer v' this.Version ' 调试模式已开启')
         }
     }
 
-    ; 调试日志：写脚本同目录的 1explorer_debug.log，同时输出到 OutputDebug（可用 DebugView 查看）
     static Log(msg) {
         if !this.DebugMode
             return
@@ -376,20 +488,21 @@ class ForceOneExplorerWindow {
         for hwnd in WinGetList('ahk_class CabinetWClass') {
             if this.IgnoreWindows.Has(hwnd)
                 continue
-            for classNN in WinGetControls(hwnd) {
-                if classNN ~= '^ShellTabWindowClass\d+'
-                    windowCount++
+            try {
+                for classNN in WinGetControls(hwnd) {
+                    if SubStr(classNN, 1, 19) = 'ShellTabWindowClass'
+                        windowCount++
+                }
             }
         }
-        ; wait for window count to update（忽略不合并的窗口，避免每次都等到超时）
-        ; 注意必须在循环内实时重算：等的正是 shellWindows 数量变化
         timeout := A_TickCount + 3000
         expected := -1
         while windowCount != expected {
             expected := 0
             for w in shellWindows {
                 try {
-                    if !this.IgnoreWindows.Has(w.hwnd)
+                    wh := w.hwnd
+                    if !this.IgnoreWindows.Has(wh) && WinExist(wh) && WinGetClass(wh) = 'CabinetWClass'
                         expected++
                 }
             }
@@ -403,75 +516,103 @@ class ForceOneExplorerWindow {
         }
     }
 
-    ; 在 FirstWindow 中为新路径打开标签页，返回是否成功
     static OpenInNewTab(path) {
         shellWindows := this.shellWindows
-        ; 先解析路径，解析失败就不创建标签页
         PIDL := 0
         if !FileExist(path) {
             parsePath := path
-            ; matches a shell folder path such as ::{F874310E-B6B7-47DC-BC84-B9E6B38F5903}
             if parsePath ~= 'i)^::{[0-9A-F-]+}$'
                 parsePath := 'shell:' parsePath
-            ; SHParseDisplayName 也支持 ::{guid}\::{guid} 形式的复合路径（如"网络连接"）
             if DllCall('shell32\SHParseDisplayName', 'wstr', parsePath, 'ptr', 0, 'ptr*', &PIDL, 'uint', 0, 'ptr', 0) != 0 || PIDL = 0 {
                 this.Log('SHParseDisplayName 解析失败 path=' path)
                 return false
             }
         }
-        if !WinExist(this.FirstWindow) {
-            if PIDL
-                DllCall('ole32\CoTaskMemFree', 'ptr', PIDL)
-            return false
-        }
-        this.WaitForSameWindowCount()
-        this.LastTabItem := 0
-        this.LastTabPrevURL := ''
-        hwnd := this.FirstWindow
-        Count := shellWindows.Count()
-        ; open a new tab (https://stackoverflow.com/a/78502949)
-        SendMessage(0x0111, 0xA21B, 0, 'ShellTabWindowClass1', hwnd)
-        ; Wait for window count to change
-        timeout := A_TickCount + 3000
-        while shellWindows.Count() = Count {
-            sleep 50
-            if A_TickCount > timeout {
-                this.Log('新建标签页超时 path=' path)
-                if PIDL
-                    DllCall('ole32\CoTaskMemFree', 'ptr', PIDL)
+
+        try {
+            if !WinExist(this.FirstWindow)
+                return false
+            this.WaitForSameWindowCount()
+            this.LastTabItem := 0
+            this.LastTabPrevURL := ''
+            hwnd := this.FirstWindow
+
+            ; 快照主窗口现有标签页，避免用 Item(Count) 在并发开关窗口时抓错对象
+            existingTabs := Map()
+            for w in shellWindows {
+                try {
+                    if w.hwnd = hwnd {
+                        th := this.GetTabHwnd(w)
+                        if th
+                            existingTabs[th] := 1
+                    }
+                }
+            }
+            prevCount := shellWindows.Count
+
+            try {
+                SendMessage(0x0111, 0xA21B, 0, 'ShellTabWindowClass1', hwnd)
+            } catch {
+                this.Log('发送新建标签页消息失败 hwnd=' hwnd)
                 return false
             }
-        }
-        try Item := shellWindows.Item(Count)
-        if !IsSet(Item) {
-            this.Log('取不到新标签页对象 path=' path)
+
+            ; 等待新标签页出现在 shellWindows 中
+            Item := 0
+            timeout := A_TickCount + 3000
+            while !IsObject(Item) {
+                for w in shellWindows {
+                    try {
+                        if w.hwnd != hwnd
+                            continue
+                        th := this.GetTabHwnd(w)
+                        if th && !existingTabs.Has(th) {
+                            Item := w
+                            break
+                        }
+                    }
+                }
+                if !IsObject(Item) && shellWindows.Count > prevCount {
+                    try {
+                        candidate := shellWindows.Item(shellWindows.Count - 1)
+                        if candidate.hwnd = hwnd && !existingTabs.Has(this.GetTabHwnd(candidate))
+                            Item := candidate
+                    }
+                }
+                if IsObject(Item)
+                    break
+                if A_TickCount > timeout {
+                    this.Log('新建标签页超时 path=' path)
+                    return false
+                }
+                sleep 50
+            }
+
+            this.LastTabItem := Item
+            try this.LastTabPrevURL := Item.LocationURL
+
+            success := true
+            try {
+                if PIDL {
+                    byteCount := DllCall('shell32\ILGetSize', 'ptr', PIDL, 'uint')
+                    SAFEARRAY := Buffer(16 + 2 * A_PtrSize, 0)
+                    NumPut 'ushort', 1, SAFEARRAY, 0               ; cDims
+                    NumPut 'uint', 1, SAFEARRAY, 4                 ; cbElements
+                    NumPut 'ptr', PIDL, SAFEARRAY, 8 + A_PtrSize   ; pvData
+                    NumPut 'uint', byteCount, SAFEARRAY, 8 + 2 * A_PtrSize
+                    Item.Navigate2(ComValue(0x2011, SAFEARRAY.ptr))
+                } else {
+                    Item.Navigate2(path)
+                }
+            } catch {
+                this.Log('Navigate2 失败 path=' path)
+                success := false
+            }
+        } finally {
             if PIDL
                 DllCall('ole32\CoTaskMemFree', 'ptr', PIDL)
-            return false
         }
-        ; 记下新建标签页及其导航前地址，导航失败时据此撤销（避免主窗口被"挪到控制面板"图标下）
-        this.LastTabItem := Item
-        try this.LastTabPrevURL := Item.LocationURL
-        if PIDL {
-            byteCount := DllCall('shell32\ILGetSize', 'ptr', PIDL, 'uint')
-            SAFEARRAY := Buffer(16 + 2 * A_PtrSize, 0)
-            NumPut 'ushort', 1, SAFEARRAY, 0  ; cDims
-            NumPut 'uint', 1, SAFEARRAY, 4  ; cbElements
-            NumPut 'ptr', PIDL, SAFEARRAY, 8 + A_PtrSize  ; pvData
-            NumPut 'uint', byteCount, SAFEARRAY, 8 + 2 * A_PtrSize  ; rgsabound[1].cElements
-        }
-        success := true
-        try {
-            if PIDL
-                Item.Navigate2(ComValue(0x2011, SAFEARRAY.ptr))
-            else
-                Item.Navigate2(path)
-        } catch {
-            this.Log('Navigate2 失败 path=' path)
-            success := false
-        }
-        if PIDL
-            DllCall('ole32\CoTaskMemFree', 'ptr', PIDL)
+
         ; 某些页（如"管理存储空间"）导航后 Item 会失效，访问 Busy 会抛 E_FAIL，忽略即可
         try {
             deadline := A_TickCount + 5000
